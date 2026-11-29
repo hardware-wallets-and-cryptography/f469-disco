@@ -11,6 +11,7 @@ Check out the [documentation](./docs) folder for a tutorial and API of crypto mo
 Some examples are located in the [examples](./examples) folder.
 
 To get micropython running on the board:
+
 - Download the latest `upy-f469disco.bin` file from [releases](https://github.com/diybitcoinhardware/f469-disco/releases)
 - Make sure your power jumper on the board is set to STLK position
 - Connect the board to your computer with miniUSB cable
@@ -22,43 +23,11 @@ To get micropython running on the board:
 
 ## Build
 
-Clone this repo recursively - we have many submodules. If you forgot - makefile will do it for you, but be patient, submodules are pretty large.
+Clone this repo recursively - we have many submodules. If you forgot - Makefile will do it for you, but be patient, submodules are pretty large.
 
-### Prerequisities: Board
+### Prerequisities
 
-To compile the firmware for the board you will need `arm-none-eabi-gcc` compiler.
-
-On **MacOS** install it using brew: 
-```sh
-brew tap ArmMbed/homebrew-formulae
-brew install arm-none-eabi-gcc
-```
-
-On **Linux**: 
-```sh
-sudo apt-get install gcc-arm-none-eabi binutils-arm-none-eabi gdb-multiarch openocd
-```
-
-On **Windows**: Install linux subsystem and follow Linux instructions.
-
-### Prerequisities: Simulator
-
-You may need to install SDL2 library to simulate the screen of the device.
-
-**Linux**: 
-```sh
-sudo apt install libsdl2-dev
-```
-
-**MacOS**: 
-```sh
-brew install sdl2
-```
-
-**Windows**: 
-- `sudo apt install libsdl2-dev` on Linux side 
-- install and launch [Xming](https://sourceforge.net/projects/xming/) on Windows side
-- set `export DISPLAY=:0` on linux part
+> TODO
 
 ### Compilation
 
@@ -72,12 +41,24 @@ To launch a simulator either run `bin/micropython_unix` or simly run `make simul
 
 If something is not working you can clean up with `make clean`
 
-## Run Unittests
+## Run Unit Tests
 
-Currently unittests work only on linuxport, and there are... not many... Contributions are very welcome!
+Run all the tests
 
 ```
 make test
+```
+
+Check passing test(s)
+
+```
+bash -c 'make test 2>&1 | grep "ok"; exit ${PIPESTATUS[0]}'
+```
+
+Check failing test(s)
+
+```
+bash -c 'make test 2>&1 | grep "FAIL"; exit ${PIPESTATUS[0]}'
 ```
 
 ## IDE Configuration
