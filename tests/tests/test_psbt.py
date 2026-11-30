@@ -3,8 +3,9 @@
 
 from binascii import hexlify, unhexlify
 from embit.bip32 import HDKey
-from embit.ec import PublicKey
-from embit.psbt import PSBT
+from embit.ec import Signature
+from embit.psbt import PSBT, PSBTError
+from embit.transaction import SIGHASH, Transaction, TransactionInput, TransactionOutput
 from unittest import TestCase
 
 INVALID_VECTORS = [
@@ -68,6 +69,86 @@ VALID_VECTORS = [
 ]
 
 
+# BIP174 style 2-of-2 multisig PSBT with two inputs signed by XKEY:
+# input 0 is legacy P2SH (has non_witness_utxo), input 1 is P2SH-P2WSH
+# (has only witness_utxo, so it is not provable and embit must refuse it).
+XKEY = "tprv8ZgxMBicQKsPd9TeAdPADNnSyH9SSUUbTVeFszDE23Ki6TBB5nCefAdHkK8Fm3qMQR6sHwA56zqRmKmxnHk37JkiFzvncDqoKmPWubu7hDF"
+SIGN_PSBT = "70736274ff01009a020000000258e87a21b56daf0c23be8e7070456c336f7cbaa5c8757924f545887bb2abdd750000000000ffffffff838d0427d0ec650a68aa46bb0b098aea4422c071b2ca78352a077959d07cea1d0100000000ffffffff0270aaf00800000000160014d85c2b71d0060b09c9886aeb815e50991dda124d00e1f5050000000016001400aea9a2e5f0f876a588df5546e8742d1d87008f00000000000100bb0200000001aad73931018bd25f84ae400b68848be09db706eac2ac18298babee71ab656f8b0000000048473044022058f6fc7c6a33e1b31548d481c826c015bd30135aad42cd67790dab66d2ad243b02204a1ced2604c6735b6393e5b41691dd78b00f0c5942fb9f751856faa938157dba01feffffff0280f0fa020000000017a9140fb9463421696b82c833af241c78c17ddbde493487d0f20a270100000017a91429ca74f8a08f81999428185c97b5d852e4063f618765000000010304010000000104475221029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f2102dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d752ae2206029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f10d90c6a4f000000800000008000000080220602dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d710d90c6a4f0000008000000080010000800001012000c2eb0b0000000017a914b7f5faf40e3d40a5a459b1db3535f2b72fa921e8870103040100000001042200208c2353173743b595dfb4a07b72ba8e42e3797da74e87fe7d9d7497e3b2028903010547522103089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc21023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e7352ae2206023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e7310d90c6a4f000000800000008003000080220603089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc10d90c6a4f00000080000000800200008000220203a9a4c37f5996d3aa25dbac6b570af0650394492942460b354753ed9eeca5877110d90c6a4f000000800000008004000080002202027f6399757d2eff55a136ad02c684b1838b6556e5f1b6b34282a94b6b5005109610d90c6a4f00000080000000800500008000"
+# Pubkeys XKEY must sign with, per input
+SIGN_PUBKEYS = [
+    [
+        "029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f",
+        "02dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d7",
+    ],
+    [
+        "03089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc",
+        "023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e73",
+    ],
+]
+MISSING_PROOF = "Missing non_witness_utxo"
+# Input amounts (50_000_000 + 200_000_000) minus output amounts (149_990_000 + 100_000_000)
+SIGN_FEE = 10000
+
+
+def _unproven_psbt():
+    """The vector as is: input 1 only carries witness_utxo."""
+    return PSBT.parse(unhexlify(SIGN_PSBT))
+
+
+def _proven_psbt(previous_outputs=2):
+    """The vector with a previous transaction for input 1, so every input is provable.
+
+    Input 1 spends output 1, so `previous_outputs` < 2 makes that index invalid.
+    """
+    psbt = _unproven_psbt()
+    spent = psbt.inputs[1].witness_utxo
+    previous = Transaction(
+        vin=[TransactionInput(b"\x01" * 32, 0)],
+        vout=[TransactionOutput(1, spent.script_pubkey)] * (previous_outputs - 1)
+        + [spent],
+    )
+    old_txid = psbt.inputs[1].txid
+    psbt.inputs[1].non_witness_utxo = previous
+    # The global transaction is serialized in wire (reversed) txid order
+    raw = psbt.serialize().replace(
+        bytes(reversed(old_txid)), bytes(reversed(previous.txid()))
+    )
+    return PSBT.parse(raw)
+
+
+def _signatures_valid(testcase, psbt):
+    """Every expected key signed every input with SIGHASH_ALL and the signature verifies."""
+    for i, inp in enumerate(psbt.inputs):
+        if i == 0:
+            digest = psbt.tx.sighash_legacy(i, inp.redeem_script, SIGHASH.ALL)
+        else:
+            digest = psbt.tx.sighash_segwit(
+                i, inp.witness_script, inp.utxo.value, SIGHASH.ALL
+            )
+        testcase.assertEqual(len(inp.partial_sigs), len(SIGN_PUBKEYS[i]))
+        for pub, sig in inp.partial_sigs.items():
+            testcase.assertIn(hexlify(pub.serialize()).decode(), SIGN_PUBKEYS[i])
+            testcase.assertEqual(sig[-1], SIGHASH.ALL)
+            testcase.assertTrue(pub.verify(Signature.parse(sig[:-1]), digest))
+
+
+def _assert_psbt_error(testcase, message, func, *args, **kwargs):
+    try:
+        func(*args, **kwargs)
+    except PSBTError as e:
+        testcase.assertEqual(str(e), message)
+        return
+    testcase.fail("PSBTError %r not raised" % message)
+
+
+def _assert_rejected(testcase, psbt, message):
+    """verify, fee and signing must all fail with `message` and leave no signatures."""
+    root = HDKey.from_base58(XKEY)
+    for func in (psbt.verify, psbt.fee, lambda: psbt.sign_with(root)):
+        _assert_psbt_error(testcase, message, func)
+        testcase.assertTrue(all(not inp.partial_sigs for inp in psbt.inputs))
+
+
 class PSBTTest(TestCase):
     def test_invalid_psbts(self):
         for psbt_str in INVALID_VECTORS:
@@ -88,29 +169,78 @@ class PSBTTest(TestCase):
             self.assertEqual(psbt_act.serialize(), psbt_bytes, msg)
 
     def test_sign(self):
-        """Parses a PSBT, signs both inputs (1 segwit and 1 legacy), and verifies signatures are valid"""
-        xkey = HDKey.from_base58(
-            "tprv8ZgxMBicQKsPd9TeAdPADNnSyH9SSUUbTVeFszDE23Ki6TBB5nCefAdHkK8Fm3qMQR6sHwA56zqRmKmxnHk37JkiFzvncDqoKmPWubu7hDF"
+        """Signs a legacy and a P2SH-P2WSH input after verifying both, and checks every signature"""
+        psbt = _proven_psbt()
+        self.assertTrue(psbt.verify())
+        self.assertEqual(psbt.fee(), SIGN_FEE)
+        self.assertEqual(psbt.sign_with(HDKey.from_base58(XKEY)), 4)
+        _signatures_valid(self, psbt)
+
+    def test_sign_with_unrelated_key_adds_nothing(self):
+        psbt = _proven_psbt()
+        key = HDKey.from_seed(bytes(range(32)))
+        self.assertEqual(psbt.sign_with(key), 0)
+        self.assertTrue(all(not inp.partial_sigs for inp in psbt.inputs))
+
+    def test_default_rejects_witness_only_input(self):
+        """The unmodified vector cannot be fee-verified, so nothing may be signed"""
+        _assert_rejected(self, _unproven_psbt(), MISSING_PROOF)
+
+    def test_missing_proof_on_any_input_is_rejected(self):
+        for missing in range(2):
+            psbt = _proven_psbt()
+            psbt.inputs[missing].non_witness_utxo = None
+            self.assertFalse(psbt.verify(ignore_missing=True))
+            _assert_rejected(self, psbt, MISSING_PROOF)
+
+    def test_signing_other_key_still_requires_all_proofs(self):
+        psbt = _proven_psbt()
+        psbt.inputs[1].non_witness_utxo = None
+        key = HDKey.from_seed(bytes(range(32)))
+        _assert_psbt_error(self, MISSING_PROOF, psbt.sign_with, key)
+
+    def test_wrong_previous_transaction_is_rejected(self):
+        for i in range(2):
+            psbt = _proven_psbt()
+            previous = psbt.inputs[i].non_witness_utxo
+            previous.vout[0] = TransactionOutput(
+                previous.vout[0].value + 1, previous.vout[0].script_pubkey
+            )
+            _assert_rejected(
+                self, psbt, "Previous txid doesn't match non_witness_utxo txid"
+            )
+
+    def test_conflicting_witness_utxo_is_rejected(self):
+        psbt = _proven_psbt()
+        witness = psbt.inputs[1].witness_utxo
+        psbt.inputs[1].witness_utxo = TransactionOutput(
+            witness.value * 2, witness.script_pubkey
         )
-        psbt_str = "70736274ff01009a020000000258e87a21b56daf0c23be8e7070456c336f7cbaa5c8757924f545887bb2abdd750000000000ffffffff838d0427d0ec650a68aa46bb0b098aea4422c071b2ca78352a077959d07cea1d0100000000ffffffff0270aaf00800000000160014d85c2b71d0060b09c9886aeb815e50991dda124d00e1f5050000000016001400aea9a2e5f0f876a588df5546e8742d1d87008f00000000000100bb0200000001aad73931018bd25f84ae400b68848be09db706eac2ac18298babee71ab656f8b0000000048473044022058f6fc7c6a33e1b31548d481c826c015bd30135aad42cd67790dab66d2ad243b02204a1ced2604c6735b6393e5b41691dd78b00f0c5942fb9f751856faa938157dba01feffffff0280f0fa020000000017a9140fb9463421696b82c833af241c78c17ddbde493487d0f20a270100000017a91429ca74f8a08f81999428185c97b5d852e4063f618765000000010304010000000104475221029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f2102dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d752ae2206029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f10d90c6a4f000000800000008000000080220602dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d710d90c6a4f0000008000000080010000800001012000c2eb0b0000000017a914b7f5faf40e3d40a5a459b1db3535f2b72fa921e8870103040100000001042200208c2353173743b595dfb4a07b72ba8e42e3797da74e87fe7d9d7497e3b2028903010547522103089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc21023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e7352ae2206023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e7310d90c6a4f000000800000008003000080220603089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc10d90c6a4f00000080000000800200008000220203a9a4c37f5996d3aa25dbac6b570af0650394492942460b354753ed9eeca5877110d90c6a4f000000800000008004000080002202027f6399757d2eff55a136ad02c684b1838b6556e5f1b6b34282a94b6b5005109610d90c6a4f00000080000000800500008000"
-        # Expected pubkeys per input (2 sigs per input for 2-of-2 multisig)
-        exp_pubkeys = [
-            ["029583bf39ae0a609747ad199addd634fa6108559d6c5cd39b4c2183f1ab96e07f",
-             "02dab61ff49a14db6a7d02b0cd1fbb78fc4b18312b5b4e54dae4dba2fbfef536d7"],
-            ["03089dc10c7ac6db54f91329af617333db388cead0c231f723379d1b99030b02dc",
-             "023add904f3d6dcf59ddb906b0dee23529b7ffb9ed50e5e86151926860221f0e73"],
-        ]
-        psbt = PSBT.parse(unhexlify(psbt_str))
-        psbt.sign_with(xkey)
-        for i in range(len(psbt.inputs)):
-            inp = psbt.inputs[i]
-            # Check correct number of signatures
-            self.assertEqual(len(inp.partial_sigs), len(exp_pubkeys[i]))
-            # Check signatures exist for expected pubkeys
-            for act_pub, act_sig in inp.partial_sigs.items():
-                act_pub_str = hexlify(act_pub.serialize()).decode("utf-8")
-                self.assertIn(act_pub_str, exp_pubkeys[i])
-                # Verify signature is DER encoded and has sighash byte
-                self.assertTrue(len(act_sig) > 8)  # min DER sig length
-                self.assertEqual(act_sig[0], 0x30)  # DER sequence marker
-                self.assertIn(act_sig[-1], [0x01, 0x02, 0x03, 0x81, 0x82, 0x83])  # valid sighash types
+        psbt = PSBT.parse(psbt.serialize())
+        _assert_rejected(self, psbt, "Witness UTXO does not match previous transaction")
+
+    def test_previous_output_index_out_of_range_is_rejected(self):
+        _assert_rejected(self, _proven_psbt(previous_outputs=1), "Previous output index out of range")
+
+    def test_unchecked_signing_is_explicit_opt_out(self):
+        """verify_utxos=False signs the unproven vector; the default never does"""
+        psbt = _unproven_psbt()
+        self.assertEqual(psbt.fee(verify_utxos=False), SIGN_FEE)
+        self.assertEqual(psbt.sign_with(HDKey.from_base58(XKEY), verify_utxos=False), 4)
+        _signatures_valid(self, psbt)
+
+    def test_verify_utxos_must_be_boolean(self):
+        psbt = _proven_psbt()
+        root = HDKey.from_base58(XKEY)
+        for value in (None, 0, "False"):
+            _assert_psbt_error(
+                self, "verify_utxos must be a boolean", psbt.fee, verify_utxos=value
+            )
+            _assert_psbt_error(
+                self,
+                "verify_utxos must be a boolean",
+                psbt.sign_with,
+                root,
+                verify_utxos=value,
+            )
+        self.assertTrue(all(not inp.partial_sigs for inp in psbt.inputs))
