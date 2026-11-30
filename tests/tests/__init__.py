@@ -5,3 +5,7 @@ from .test_bip32 import *
 from .test_psbt import *
 from .test_bip39 import *
 from .test_hmac import *
+from .test_bcur import *
+from .test_microur import *
+from .test_unix_sim import *
+from .test_asyncio import *
