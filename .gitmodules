@@ -16,4 +16,4 @@
 [submodule "libs/common/embit"]
 	path = libs/common/embit
 	url = https://github.com/hardware-wallets-and-cryptography/embit.git
-	branch = f469-disco--pin
+	branch = new-pin-Dec-4
